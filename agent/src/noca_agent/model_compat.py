@@ -10,6 +10,7 @@ from dataclasses import replace
 import json
 import re
 
+from pydantic import TypeAdapter, ValidationError
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelHTTPError
 
@@ -97,6 +98,20 @@ def without_length_limits(schema):
     return schema
 
 
+_ACTION_JSON = TypeAdapter(object)
+
+
+def _decode_action_json(value):
+    if not isinstance(value, str):
+        return value
+    try:
+        # Match the tool validator's depth limit. A deeper Python object can
+        # make even the validation error impossible to send back to the model.
+        return _ACTION_JSON.validate_json(value)
+    except ValidationError:
+        return value  # Let the tool validator request a correction.
+
+
 class FlatActionSchema(AbstractCapability):
     async def prepare_tools(self, ctx, tool_defs):
         return [replace(t, parameters_json_schema=without_length_limits(flatten_actions(t.parameters_json_schema)))
@@ -105,19 +120,16 @@ class FlatActionSchema(AbstractCapability):
     async def before_tool_validate(self, ctx, *, call, tool_def, args):
         if call.tool_name != "computer_action":
             return args
-        decoded = json.loads(args) if isinstance(args, str) else args
+        decoded = _decode_action_json(args)
         if not isinstance(decoded, dict) or not isinstance(decoded.get("actions"), list):
             return args
         actions = []
         for action in decoded["actions"]:
-            if isinstance(action, str):
-                try:
-                    action = json.loads(action)
-                except ValueError:
-                    pass  # Validation reports it.
+            action = _decode_action_json(action)
             if isinstance(action, dict):
-                # Flattened fields a model fills with null are not part of that action.
-                action = {k: v for k, v in action.items() if v is not None}
+                # Only set_value has a required field that accepts null.
+                is_set_value = action.get("action") == "set_value"
+                action = {k: v for k, v in action.items() if v is not None or (is_set_value and k == "value")}
             actions.append(action)
         return {**decoded, "actions": actions}
 

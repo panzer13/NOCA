@@ -20,6 +20,7 @@ from pydantic_ai import Agent, BinaryContent, ToolOutput, UsageLimits
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.models import Model
 
+from .argument_repair import DuplicateKeyError, unique_object
 from .audit import AuditHooks, ModelRetryPolicy
 from .config import ConfigurationError, Settings
 from .mcp import server_summary
@@ -115,11 +116,15 @@ _LEAKED_PARAMETER = re.compile(r'\s*<parameter name="([^"]+)">')
 _POSITION = re.compile(r"\$?(\d+)")
 
 
+def _plan_json(text: str):
+    return json.loads(text, object_pairs_hook=unique_object)
+
+
 def _leaked_value(field: str, text: str):
     """Parse one leaked fragment: a JSON list or step object, or a requirement string."""
     text = text.strip().removesuffix("</parameter>").strip()
     if field == "steps" or text[:1] in "[{":
-        return json.loads(text)
+        return _plan_json(text)
     return text
 
 
@@ -134,8 +139,8 @@ def repair_plan_arguments(args):
     """
     if isinstance(args, str):
         try:
-            args = json.loads(args)
-        except ValueError:
+            args = _plan_json(args)
+        except (ValueError, RecursionError):
             return None
     if not isinstance(args, dict) or not any(
             (isinstance(v, str) and "<parameter name=" in v) or _POSITION.fullmatch(k)
@@ -145,7 +150,10 @@ def repair_plan_arguments(args):
     try:
         for key, value in args.items():
             if match := _POSITION.fullmatch(key):
-                positional[int(match.group(1))] = value
+                index = int(match.group(1))
+                if index in positional:
+                    return None  # Aliases such as "$1" and "1" must not overwrite a step.
+                positional[index] = value
                 repaired = True
                 continue
             if key not in ("steps", "requirements"):
@@ -172,12 +180,12 @@ def repair_plan_arguments(args):
         for index in sorted(positional):
             item = positional[index]
             if isinstance(item, str) and item.strip()[:1] == "{":
-                item = json.loads(item)
+                item = _plan_json(item)
             target = "steps" if isinstance(item, dict) else "requirements"
             if not isinstance(fields.get(target), list) or len(fields[target]) != index:
                 return None  # Positions must continue a list started at item 0.
             fields[target].append(item)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not repaired or set(lost) & set(fields):
         return None
@@ -254,7 +262,19 @@ class _PlanningRequests(AuditHooks):
         self.rejection = None
         call = output_context.tool_call
         if call is not None and call.tool_name == "propose_plan":
-            repaired = repair_plan_arguments(output)
+            # Even an otherwise valid plan can lose a step if the schema
+            # validator receives duplicate keys and keeps only the last value.
+            try:
+                args = _plan_json(output) if isinstance(output, str) else output
+            except DuplicateKeyError as error:
+                self.emit("planning_validation_error", error=type(error).__name__)
+                raise ModelRetry("Return corrected plan arguments without duplicate JSON keys. "
+                                 "Put all steps and requirements in their respective arrays.") from None
+            except (ValueError, RecursionError):
+                return output  # Let the schema validator report malformed JSON.
+            if not isinstance(args, dict):
+                return output
+            repaired = repair_plan_arguments(args)
             if repaired is not None:
                 output, lost = repaired
                 # Record the repair without free-form plan content.

@@ -47,7 +47,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.capabilities import ProcessHistory
-from pydantic_ai.exceptions import (IncompleteToolCall, ModelAPIError, ModelHTTPError, ToolRetryError,
+from pydantic_ai.exceptions import (IncompleteToolCall, ModelAPIError, ModelHTTPError, ToolFailed, ToolRetryError,
                                    UnexpectedModelBehavior)
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
@@ -55,12 +55,12 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
 from .audit import AuditHooks, ModelRetryPolicy
-from .ledger import step_details as read_step_details
+from .ledger import model_result, step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import CompactActionSchema, FlatActionSchema, needs_flat_actions
 from .compaction import (CompactionError, ExecutorCompaction, archive_lineage, as_plain_conversation, read_archive,
                          referenced_archives)
-from .clients import ServiceClients, ServiceError, model_headers, tls_context
+from .clients import INDEXED_BROWSER_ACTIONS, ServiceClients, ServiceError, model_headers, tls_context
 from .compatibility import compatibility
 from .config import ModelSettings, Settings
 from .mcp import MCPConnectionError, mcp_tools, server_summary
@@ -438,10 +438,12 @@ class _RunHooks(AuditHooks):
         self.operation_ids: set[str] = set()
         self.approval_required = approval_required
         self.approval_pending = False
+        self.browser_rejected = False
         self.on_request = on_request
 
     async def after_model_request(self, ctx, *, request_context, response):
         self.approval_pending = False
+        self.browser_rejected = False
         return await super().after_model_request(ctx, request_context=request_context, response=response)
 
     async def before_output_validate(self, ctx, *, output_context, output):
@@ -525,6 +527,11 @@ class _RunHooks(AuditHooks):
             raise UsageLimitExceeded("Model request allocation exhausted")
         if self.approval_pending:
             raise ApprovalRequired()
+        if self.browser_rejected:
+            # A queued submit or paste may depend on the rejected action. Skip
+            # the rest of this prediction without generating evidence or retries.
+            raise ToolFailed("Not executed because an earlier browser action was rejected. "
+                             "Check the current state before continuing.")
         # The SDK runs this hook inside wrap_tool_execute. Only mark the call
         # in flight after cancellation and approval checks pass.
         self.in_flight = {"call_id": call.tool_call_id,
@@ -535,13 +542,20 @@ class _RunHooks(AuditHooks):
         try:
             return await handler(args)
         except ToolRetryError:
+            # Both a local missing argument and a marked controller refusal
+            # invalidate dependent calls that were proposed in the same turn.
+            if call.tool_name == "browser" and args.get("command") in INDEXED_BROWSER_ACTIONS:
+                self.browser_rejected = True
             # ModelRetry rejects a call before dispatch; nothing remains to reconcile.
             self.in_flight, self.last_tool_error = None, None
             raise
 
-    def _read_failure(self, call, code: str) -> ModelRetry:
+    def _read_failure(self, call, code: str, command: str | None = None) -> ModelRetry:
         self.last_tool_error = code
         self.in_flight = None
+        if call.tool_name == "terminal" and command == "read_file" and code == "service_http_413":
+            return ModelRetry(f"terminal read_file failed ({code}). The file may exceed the 1 MiB read limit. "
+                              "Use a targeted read-only check for the needed section. Do not retry the full read.")
         return ModelRetry(f"{call.tool_name} failed ({code}). This call cannot change the target; "
                           "observe again or use another approach.")
 
@@ -559,7 +573,7 @@ class _RunHooks(AuditHooks):
             raise error
         if self.in_flight["read_only"]:
             code = error.code if isinstance(error, ServiceError) else "read_tool_failed"
-            raise self._read_failure(call, code) from None
+            raise self._read_failure(call, code, args.get("command")) from None
         raise error
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
@@ -683,7 +697,7 @@ class _RunHooks(AuditHooks):
                 # Keep the already obtained screenshot even if parser integration fails.
                 self.observations[-1].result = {"observation": cleaned, "parser_error": error.code}
                 raise self._read_failure(call, error.code) from None
-        content = {"observation_id": observation_id, "result": cleaned}
+        content = {"observation_id": observation_id, **model_result(call.tool_name, cleaned)}
         if len(images) > 1:
             content["image_count"] = len(images)  # Indexes for inspect_image and zoom_screenshot.
         if wrapper is not None:

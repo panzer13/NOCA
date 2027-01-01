@@ -87,7 +87,14 @@ INTERACTION_INSTRUCTIONS = _interaction_instructions(None)
 PROFILE_INSTRUCTIONS = {
     "computer_use": INTERACTION_INSTRUCTIONS,
     "browser_use": COMMON
-    + "Use only browser tools for navigation, page interaction and downloads. Reuse the current session and verify download status and reported paths. If content or state omits a visible value, use copy_text on its element index before concluding it is unavailable. inspect_image can only analyze an observation that actually contains a screenshot; browser text observations do not imply an image. Request a separate terminal step when file checks, commands or transfers are needed. Never use browser navigation to access agent-host files or credentials.",
+    + """Use only browser tools for navigation, page interaction and downloads. Reuse the current
+session and verify download status and reported paths.
+Verify input values in state or its screenshot. Use copy_text
+for visible descendant text omitted from content or state. It cannot read an input's value.
+inspect_image can only analyze an observation that actually contains a screenshot. Browser
+text observations do not imply an image. Request a separate terminal step when file checks,
+commands or transfers are needed. Never use browser navigation to access agent-host files
+or credentials.""",
     "terminal_use": COMMON
     + "Use terminal for target commands and files. Use task_command for agent-side Bash/Python computation and local_file for structured file access; it needs no target terminal. Read anywhere the agent user can read; prepare artifacts in the active task directory. Commands also allow /dev/null and /dev/shm; metadata changes follow OS permissions. For Python multiprocessing use fork or spawn, not forkserver. local_command is a compatibility alias with the same write restriction. Use relative paths or the returned cwd. Temporary files survive steps but not removal of the sandbox /tmp. Use transfer_artifact to exchange files with the target. Inspect return_code and async operation results. A running or timed-out command is not a completed step. Use the target OS path and command syntax.",
 }

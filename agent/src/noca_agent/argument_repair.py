@@ -7,10 +7,14 @@ import json
 import math
 
 
-def _unique_object(pairs):
+class DuplicateKeyError(ValueError):
+    """Two names in a JSON object decode to the same key."""
+
+
+def unique_object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise ValueError("Duplicate key")
+        raise DuplicateKeyError("Duplicate key")
     return obj
 
 
@@ -23,7 +27,7 @@ def _finite(text):
 
 def _parse(text):
     try:
-        return json.loads(text, object_pairs_hook=_unique_object, parse_float=_finite, parse_constant=_finite)
+        return json.loads(text, object_pairs_hook=unique_object, parse_float=_finite, parse_constant=_finite)
     except (ValueError, RecursionError):
         return None
 

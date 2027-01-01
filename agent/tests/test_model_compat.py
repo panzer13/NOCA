@@ -77,6 +77,23 @@ class FlatActionTests(unittest.TestCase):
         self.assertIn("maxItems", json.dumps(tools[0].parameters_json_schema))
         self.assertIs(prepared[1], tools[1])
 
+    def test_gemini_preserves_explicit_null_only_for_set_value(self):
+        tool = Tool(ComputerInteraction(object()).computer_action)
+        call = SimpleNamespace(tool_name="computer_action")
+        target = {"ref": "@e3"}
+
+        def validate(action):
+            args = asyncio.run(FlatActionSchema().before_tool_validate(
+                None, call=call, tool_def=tool.tool_def, args={"state_id": "s1", "actions": [action]}))
+            return tool.function_schema.validator.validate_python(args)["actions"][0]
+
+        action = {"action": "set_value", "target": target, "value": None, "count": None}
+        self.assertIsNone(validate(action).value)
+        self.assertIsNone(validate(json.dumps(action)).value)
+        self.assertEqual(validate({"action": "click", "target": target, "value": None}).count, 1)
+        with self.assertRaises(ValidationError):
+            validate({"action": "set_value", "target": target})
+
     def test_compact_schema_keeps_bounds_and_only_reachable_definitions(self):
         interaction = ComputerInteraction(object())
         tool = Tool(interaction.computer_action)
@@ -125,17 +142,16 @@ class FlatActionTests(unittest.TestCase):
             with self.subTest(actions=invalid), self.assertRaises(ValidationError):
                 validate(invalid)
 
-    def test_compact_schema_does_not_change_gemini_json_handling(self):
+    def test_invalid_json_reaches_the_tool_validator(self):
         tool = Tool(ComputerInteraction(object()).computer_action)
         call = SimpleNamespace(tool_name="computer_action")
         raw = '{"state_id":"s1","actions":['
         args = dict(call=call, tool_def=tool.tool_def, args=raw)
-        with self.assertRaises(json.JSONDecodeError):
-            asyncio.run(FlatActionSchema().before_tool_validate(None, **args))
-        result = asyncio.run(CompactActionSchema().before_tool_validate(None, **args))
-        self.assertIs(result, raw)
-        with self.assertRaises(ValidationError):
-            tool.function_schema.validator.validate_json(result)
+        for capability in (FlatActionSchema(), CompactActionSchema()):
+            result = asyncio.run(capability.before_tool_validate(None, **args))
+            self.assertIs(result, raw)
+            with self.assertRaises(ValidationError):
+                tool.function_schema.validator.validate_json(result)
 
 
 if __name__ == "__main__":

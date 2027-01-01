@@ -115,6 +115,26 @@ class PlanRepairTests(unittest.IsolatedAsyncioTestCase):
             {"steps": '<parameter name="$0">' + first, "$1": step("b"), "requirements": '<parameter name="$0">keep'}))
         self.assertEqual(([s["id"] for s in fields["steps"]], fields["requirements"], lost), (["a", "b"], ["keep"], []))
 
+    def test_duplicate_positional_aliases_are_ambiguous(self):
+        first = '<parameter name="$0">' + json.dumps(step("a"))
+        for positions in ({"$1": step("b"), "1": step("c")}, {"1": step("c"), "$1": step("b")},
+                          {"$1": step("b"), "$01": step("c")}):
+            with self.subTest(keys=list(positions)):
+                self.assertIsNone(repair_plan_arguments({"steps": first, **positions}))
+        self.assertIsNone(repair_plan_arguments(json.dumps({
+            "steps": [step("a")], "requirements": '<parameter name="$0">first', "1": "second", "$1": "third"})))
+
+    def test_repeated_keys_are_not_repaired_in_raw_or_embedded_json(self):
+        repeated = '{"id":"lost","id":"kept","reuse":true}'
+        for args in (
+            '{"steps":[{"id":"a","reuse":true}],"$1":{"id":"b","reuse":true},"$1":{"id":"c","reuse":true}}',
+            {"steps": '<parameter name="$0">' + repeated},
+            {"requirements": '<parameter name="steps">[' + repeated + ']'},
+            {"steps": [step("a")], "$1": repeated},
+        ):
+            with self.subTest(args=args):
+                self.assertIsNone(repair_plan_arguments(args))
+
     async def test_repaired_plan_needs_no_correction_request(self):
         leaked = next(case["leaked"] for case in leaked_cases() if list(case["leaked"]) == ["requirements"])
         requests, events = [], []
@@ -376,19 +396,56 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_recorded_malformed_plan_is_corrected_through_chat_transport(self):
         # Actual benchmark output whose nested step fields were flattened: repair
         # cannot recover it, so the model's own correction must.
-        malformed = unrepairable_leak()
+        await self._assert_plan_correction(unrepairable_leak())
+
+    async def test_duplicate_positional_aliases_require_model_correction(self):
+        await self._assert_plan_correction({
+            "steps": '<parameter name="$0">' + json.dumps(step("a")), "$1": step("b"), "1": step("c")})
+
+    async def test_repeated_json_keys_require_model_correction(self):
+        first, second = json.dumps(step("a")), json.dumps(step("b"))
+        for raw in (
+            '{"steps":[' + first + '],"$1":' + second + ',"$1":' + json.dumps(step("c")) + '}',
+            '{"steps":[' + first + '],"steps":[' + second + ']}',
+            '{"steps":[' + first + '],"requirements":["first"],"requirements":["second"]}',
+            r'{"steps":[{"id":"first","\u0069d":"second","reuse":true}]}',
+        ):
+            with self.subTest(raw=raw):
+                await self._assert_plan_correction(raw, ("duplicate",))
+
+    async def test_json_string_repair_cannot_hide_repeated_step_keys(self):
+        self.settings.models["default"].repair_json_arguments = True
+        await self._assert_plan_correction(
+            {"steps": '[{"id":"first","id":"second","reuse":true}]'}, ("list_type",))
+        await self._assert_plan_correction(
+            {"steps": '<parameter name="$0">{"id":"first","id":"second","reuse":true}'}, ("list_type",))
+
+    async def test_repeated_key_corrections_obey_request_and_retry_limits(self):
+        raw = '{"steps":[],"steps":[{"id":"last","reuse":true}]}'
+
+        def model(messages, info):
+            return ModelResponse(parts=[ToolCallPart("propose_plan", raw)])
+
+        for budget, attempts, error in ((1, 1, "model_request_budget_exhausted"), (5, 3, "invalid_plan")):
+            with self.subTest(budget=budget):
+                result = await create_plan("Verify", settings=self.settings, request_budget=budget,
+                                           model=FunctionModel(model))
+                self.assertEqual((result.output, result.model_requests, result.error), (None, attempts, error))
+
+    async def _assert_plan_correction(self, malformed, expected=("list_type", "extra_forbidden")):
         valid = {"requirements": ["Verify the requested result"], "steps": [step("verify")]}
         requests, reservations, events = [], [], []
 
         def provider(request):
             requests.append(json.loads(request.content))
+            args = malformed if len(requests) == 1 else valid
             return httpx2.Response(200, json={
                 "id": f"response-{len(requests)}", "object": "chat.completion",
                 "created": 0, "model": "test",
                 "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                     "role": "assistant", "content": None, "tool_calls": [{
                         "id": f"plan-{len(requests)}", "type": "function", "function": {
-                            "name": "propose_plan", "arguments": json.dumps(malformed if len(requests) == 1 else valid)
+                            "name": "propose_plan", "arguments": args if isinstance(args, str) else json.dumps(args)
                         }}]}}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
             })
@@ -404,9 +461,11 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 2)
         feedback = [m for m in requests[1]["messages"] if m["role"] == "tool"]
         self.assertEqual(feedback[0]["tool_call_id"], "plan-1")
-        self.assertIn("list_type", feedback[0]["content"])
-        self.assertIn("extra_forbidden", feedback[0]["content"])
+        for detail in expected:
+            self.assertIn(detail, feedback[0]["content"])
         self.assertEqual(sum(e["event"] == "model_response" for e in events), 2)
+        self.assertIn("planning_validation_error", [e["event"] for e in events])
+        self.assertNotIn("plan_arguments_repaired", [e["event"] for e in events])
 
     async def test_validation_correction_respects_remaining_and_configured_budget(self):
         for allocation, configured in [(1, 5), (5, 1)]:

@@ -37,6 +37,9 @@ CONTENT_FILTER_RETRIES = 2
 
 def transient_model_error(error: Exception) -> bool:
     if isinstance(error, ModelHTTPError):
+        # Repeating the request cannot raise the router's response limit.
+        if error.status_code == 502 and (error.headers or {}).get("x-noca-router-error") == "response_too_large":
+            return False
         return error.status_code in RETRYABLE_STATUS
     return isinstance(error, (ModelAPIError, APIConnectionError, TimeoutError))
 
